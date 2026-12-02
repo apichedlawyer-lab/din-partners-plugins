@@ -2,6 +2,8 @@
 
 repo นี้เป็น plugin marketplace ชื่อ `din-partners` · มี plugin เดียวคือ `din-legal` (ระยะ 1 รุ่น 0.1.0)
 
+**repo นี้เป็น public (2 ธ.ค. 2569):** ทุกไฟล์และทุก commit อ่านได้ทั่วไป · ห้าม commit ข้อมูลลูกความ รหัสแฟ้ม ชื่อบุคคล พาธส่วนตัว หรือ secret ทุกกรณี · สแกนก่อน commit ทุกครั้ง
+
 ## รุ่นนี้มีอะไร
 
 | ส่วน | ใช้ทำอะไร |
@@ -23,23 +25,22 @@ repo นี้เป็น plugin marketplace ชื่อ `din-partners` · ม
 
 ## ติดตั้ง (ทำครั้งเดียวต่อเครื่อง · macOS)
 
-ต้องมีก่อน:
+ต้องมีก่อน (ไม่ต้องมีบัญชี GitHub):
 1. Claude Code (แอป Claude แท็บ Code หรือ CLI `claude`)
-2. บัญชี GitHub ที่ได้สิทธิ์อ่าน repo นี้ (ช่วงทดลองเจ้าของเพิ่มเป็น collaborator · หลังย้ายไป Organization ใช้สิทธิ์สมาชิก)
-3. GitHub CLI login แล้ว: `gh auth login` จากนั้น `gh auth setup-git`
-4. แอป ChatGPT และ login Codex ด้วยบัญชีของตนเอง:
+2. git (macOS: มากับ Command Line Tools · ถ้ายังไม่มีให้รัน `xcode-select --install`)
+3. แอป ChatGPT และ login Codex ด้วยบัญชีของตนเอง:
 
 ```bash
 /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex login
 ```
 
-5. ตั้งให้ Claude Code ดึง plugin ผ่าน HTTPS (เครื่องที่ไม่มี SSH key ต้องตั้ง ไม่เช่นนั้นการติดตั้งและอัปเดตจากในแอปจะล้ม) โดยเพิ่มใน `~/.claude/settings.json`:
+4. ตั้งให้ Claude Code ดึง plugin ผ่าน HTTPS (เครื่องที่ไม่มี SSH key ต้องตั้ง ไม่เช่นนั้นการติดตั้งและอัปเดตจากในแอปจะล้ม) โดยเพิ่มใน `~/.claude/settings.json`:
 
 ```json
 { "env": { "CLAUDE_CODE_PLUGIN_PREFER_HTTPS": "1" } }
 ```
 
-ติดตั้ง (repo อยู่ในบัญชี `apichedlawyer-lab` ชั่วคราว · ย้ายไป Organization ของสำนักงานแล้วจะแจ้งคำสั่งใหม่):
+ติดตั้ง (repo อยู่ในบัญชี `apichedlawyer-lab` · ถ้าย้ายไป Organization ของสำนักงานจะแจ้งคำสั่งใหม่):
 
 ```bash
 claude plugin marketplace add apichedlawyer-lab/din-partners-plugins
