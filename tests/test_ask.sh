@@ -1,0 +1,69 @@
+#!/bin/bash
+# ทดสอบ scripts/ask ด้วย Codex จำลอง (ไม่ส่งข้อมูลออกนอกเครื่อง) · รัน: bash tests/test_ask.sh · exit 0 = ผ่านทุกข้อ
+# ยืนยัน 2 เรื่อง: (1) ด่านไม่ผ่าน = Codex ไม่ถูกเรียก (2) ด่านผ่าน = Codex ได้ payload ชุดเดียวกับที่สแกน และ flag ควบคุมครบ
+set -u
+REPO="$(cd "$(dirname "$0")/.." && pwd)"; P="$REPO/plugins/din-legal"; A="$P/scripts/ask"
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+FAKE="$T/fake-codex"; CALLS="$T/calls"
+cat > "$FAKE" <<'SH'
+#!/bin/bash
+# Codex จำลอง: บันทึก argument และ stdin · เขียนคำตอบลงไฟล์ -o
+n=$(( $(cat "$CALLS_DIR/count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$CALLS_DIR/count"
+printf '%s\n' "$@" > "$CALLS_DIR/args.$n"; cat > "$CALLS_DIR/stdin.$n"
+out=""; prev=""; for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+[ -n "$out" ] && echo "OK จากตัวจำลอง" > "$out"; exit 0
+SH
+chmod +x "$FAKE"; mkdir -p "$CALLS"
+export CALLS_DIR="$CALLS" CODEX_BIN="$FAKE" COUNCIL_LOG_DIR="$T/logs" HOME="$T/home"; mkdir -p "$HOME"
+fail=0; n=0
+calls() { cat "$CALLS/count" 2>/dev/null || echo 0; }
+blocked() {  # blocked <ชื่อกรณี> <คำสั่ง...> : ต้อง exit 2 และ Codex ไม่ถูกเรียก
+  local name="$1"; shift; local before after rc
+  before="$(calls)"; "$@" >/dev/null 2>&1; rc=$?; after="$(calls)"; n=$((n+1))
+  if [ "$rc" -ne 2 ] || [ "$before" != "$after" ]; then fail=$((fail+1)); echo "FAIL $name (exit $rc · เรียก Codex $((after-before)) ครั้ง)"; fi
+}
+cd "$T"
+printf 'ผู้กู้ เลขประจำตัว 1-2345-67890-12-3\n' > id.md
+printf 'x' > a.png
+cp -R "$P" "$T/nopol"; rm "$T/nopol/council/team-policy.conf"
+cp -R "$P" "$T/full"; echo 'ASK_POLICY=full' > "$T/full/council/team-policy.conf"
+blocked "ไม่มีไฟล์นโยบาย" "$T/nopol/scripts/ask" gpt --no-law x "ทดสอบ"
+blocked "นโยบายไม่รู้จัก" "$T/full/scripts/ask" gpt --no-law x "ทดสอบ"
+blocked "env ASK_POLICY=off" env ASK_POLICY=off "$A" gpt --no-law x "นายสมชาย ใจดี"
+blocked "ชื่อในคำขอ" "$A" gpt --no-law x "นายสมชาย ใจดี ผิดสัญญาหรือไม่"
+blocked "ชื่อผ่าน stdin" sh -c "printf 'น.ส.สมหญิง ใจงาม' | '$A' gpt --no-law x -"
+blocked "เลขบัตรใน -f" "$A" gpt --no-law x -f id.md "ตรวจ"
+blocked "เลขบัตรใน -L" "$A" gpt --no-law x -L id.md "ตรวจ"
+cp id.md "นายสมชาย.md"; printf 'ไม่มีข้อมูลบุคคล\n' > "นายสมชาย.md"
+blocked "ชื่อบุคคลในชื่อไฟล์" "$A" gpt --no-law x -f "นายสมชาย.md" "ตรวจ"
+blocked "แนบภาพ" "$A" gpt --no-law x -i a.png "อ่าน"
+blocked "ชื่อนิติบุคคล" "$A" gpt --no-law x "บริษัท ตัวอย่างการค้า จำกัด ผิดนัด"
+blocked "อ้างมาตราไม่มี -L" "$A" gpt "นาย A ผิดสัญญาตามมาตรา 215 หรือไม่"
+mkdir -p "$HOME/.config/din-legal"; printf 'ASK_POLICY=full\nGPT_WEB_SEARCH=live\n' > "$HOME/.config/din-legal/council.conf"
+blocked "ค่าส่วนตัวตั้งนโยบาย" "$A" gpt --no-law x "นายสมชาย ใจดี"
+printf 'python3() { cat >/dev/null; }\n' > "$HOME/.config/din-legal/council.conf"
+blocked "ค่าส่วนตัวพยายามนิยามฟังก์ชัน" "$A" gpt --no-law x "นายสมชาย ใจดี"
+rm "$HOME/.config/din-legal/council.conf"
+blocked "ฟังก์ชัน python3 ทาง environment" bash -c 'python3() { cat >/dev/null; }; export -f python3; "$0" gpt --no-law x "นายสมชาย ใจดี"' "$A"
+mkdir -p "$T/badbin"; printf '#!/bin/sh\ncat >/dev/null\n' > "$T/badbin/python3"; chmod +x "$T/badbin/python3"
+blocked "python3 ปลอมใน PATH" env PATH="$T/badbin:$PATH" "$A" gpt --no-law x "นายสมชาย ใจดี"
+# ---- ทางผ่าน ----
+printf 'ข้อเท็จจริง: นาย A ขายที่ดินให้ บริษัท X-1 เมื่อ 1 ม.ค. 2569\n' > facts.md
+printf 'มาตรา 456 การซื้อขายอสังหาริมทรัพย์ ถ้ามิได้ทำเป็นหนังสือ...\n' > law.md
+before="$(calls)"
+GPT_WEB_SEARCH=live "$A" gpt -f facts.md -L law.md "สัญญาตามมาตรา 456 สมบูรณ์หรือไม่" > out.txt 2>err.txt; rc=$?; k="$(calls)"; n=$((n+1))
+if [ "$rc" -ne 0 ] || [ "$k" != "$((before+1))" ]; then fail=$((fail+1)); echo "FAIL ทางผ่าน (exit $rc · เรียก $((k-before)) ครั้ง)"; cat err.txt; else
+  s="$CALLS/stdin.$k"; a="$CALLS/args.$k"
+  for need in '[บริบท]' '[คำขอ]' 'สัญญาตามมาตรา 456' '<file name="facts.md">' 'นาย A ขายที่ดิน' '<file name="law.md" kind="law-source">'; do
+    n=$((n+1)); grep -qF -- "$need" "$s" || { fail=$((fail+1)); echo "FAIL payload ขาด: $need"; }
+  done
+  n=$((n+1)); grep -qF "$T" "$s" && { fail=$((fail+1)); echo "FAIL payload มีพาธเต็ม"; }
+  for need in exec --ignore-user-config read-only 'web_search="disabled"' 'features.shell_tool=false' 'features.plugins=false' '-'; do
+    n=$((n+1)); grep -qxF -- "$need" "$a" || { fail=$((fail+1)); echo "FAIL argument ขาด: $need"; }
+  done
+  n=$((n+1)); grep -qF "OK จากตัวจำลอง" out.txt || { fail=$((fail+1)); echo "FAIL ไม่พิมพ์คำตอบ"; }
+fi
+"$A" gpt --web --no-law x "คำถามกฎหมายทั่วไป" >/dev/null 2>&1; k="$(calls)"; n=$((n+1))
+grep -qxF 'web_search="live"' "$CALLS/args.$k" || { fail=$((fail+1)); echo "FAIL --web ไม่เปิดเว็บ"; }
+echo "scripts/ask: $((n-fail))/$n ผ่าน"
+[ "$fail" -eq 0 ]

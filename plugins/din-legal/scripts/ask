@@ -9,13 +9,39 @@
 # คำตอบออกทาง stdout, error ออก stderr, และบันทึก prompt+คำตอบไว้ใน $COUNCIL_LOG_DIR/<วันที่>/ ทุกครั้ง (ค่าเริ่มต้น ~/council-logs)
 set -u
 umask 077   # กันผู้ใช้อื่นบนเครื่องอ่าน log
+# กันฟังก์ชันที่ส่งมาทาง environment (BASH_FUNC_*) ทับคำสั่งที่ด่านใช้
+unset -f python3 command cat file iconv basename dirname sed tr grep head tail mkdir mktemp date cp rm printf echo wc 2>/dev/null || true
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# ค่าส่วนตัวของผู้ใช้ (เช่น CODEX_BIN หรือรุ่นโมเดล) อ่านก่อนค่าเริ่มต้นของ plugin จึงชนะค่าเริ่มต้นได้ · ไม่มีผลต่อนโยบาย
-USER_CONF="${DIN_LEGAL_CONF:-$HOME/.config/din-legal/council.conf}"
-[ -f "$USER_CONF" ] && . "$USER_CONF"
-[ -f "$ROOT/council/council.conf" ] && . "$ROOT/council/council.conf"
 RUNNER="$ROOT/scripts/_run_with_timeout"
+# ตัวสแกนรันด้วย python ของระบบเมื่อมี เพื่อไม่ให้ PATH ของผู้ใช้เลือกตัวอื่น
+if [ -x /usr/bin/python3 ]; then PY=/usr/bin/python3; else PY="$(command -v python3 2>/dev/null || true)"; fi
+
+die()  { echo "ask: $*" >&2; exit 2; }
+warn() { echo "ask: คำเตือน: $*" >&2; }
+
+# ค่าส่วนตัว ~/.config/din-legal/council.conf: อ่านเป็นข้อมูล KEY=VALUE ไม่รันเป็นคำสั่ง · รับเฉพาะ 5 คีย์ด้านล่าง · ค่าที่ตั้งใน environment ชนะ
+# ไม่มีคีย์ใดเปลี่ยนนโยบาย การค้นเว็บ หรือตำแหน่งตัวตรวจได้
+load_user_conf() {
+  local f="$1" line key val
+  [ -f "$f" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue ;; esac
+    case "$line" in *[!\ -~]*) warn "ค่าส่วนตัว: ข้ามบรรทัดที่มีอักขระนอก ASCII ที่พิมพ์ได้: $line"; continue ;; esac
+    case "$line" in *=*) ;; *) warn "ค่าส่วนตัว: ข้ามบรรทัดที่ไม่ใช่ KEY=VALUE: $line"; continue ;; esac
+    key="${line%%=*}"; val="${line#*=}"
+    key="$(printf '%s' "$key" | tr -d ' \t')"
+    case "$val" in \"*\") val="${val#\"}"; val="${val%\"}" ;; \'*\') val="${val#\'}"; val="${val%\'}" ;; esac
+    case "$val" in '~/'*) val="$HOME/${val#'~/'}" ;; '$HOME/'*) val="$HOME/${val#'$HOME/'}" ;; esac
+    case "$key" in
+      CODEX_BIN|GPT_MODEL|GPT_EFFORT|ASK_TIMEOUT|COUNCIL_LOG_DIR)
+        [ -n "${!key:-}" ] || printf -v "$key" '%s' "$val" ;;
+      *) warn "ค่าส่วนตัว: ไม่รู้จักคีย์ '$key' (รับ CODEX_BIN GPT_MODEL GPT_EFFORT ASK_TIMEOUT COUNCIL_LOG_DIR) · ข้าม" ;;
+    esac
+  done < "$f"
+}
+load_user_conf "${DIN_LEGAL_CONF:-$HOME/.config/din-legal/council.conf}"
+[ -f "$ROOT/council/council.conf" ] && . "$ROOT/council/council.conf"
 
 usage() {
   cat <<'EOF'
@@ -39,8 +65,8 @@ Options:
   -o FILE    บันทึกคำตอบลงไฟล์นี้ด้วย
   --raw      ไม่ใส่ preamble (council/preamble.md)
   --role R   แทรกบทบาทจาก council/roles/R.md ก่อนคำขอ (auditor, opinion, rebuttal, evaluator, final-check)
-  --no-web   ห้าม ChatGPT ค้นเว็บ (ค่าเริ่มต้น)
-  --web      เปิดให้ ChatGPT ค้นเว็บ (เฉพาะงาน P/I)
+  --no-web   ห้าม ChatGPT ค้นเว็บ (ค่าเริ่มต้นเสมอ · ค่าตั้งหรือ environment เปิดแทนไม่ได้)
+  --web      เปิดให้ ChatGPT ค้นเว็บรายครั้ง (เฉพาะงาน P/I · ด่าน strict ยังสแกนทุกครั้ง)
   --         จบ option (ใช้เมื่อ prompt ขึ้นต้นด้วย "-")
   -h         แสดงวิธีใช้
 
@@ -51,9 +77,6 @@ Exit codes: 0 สำเร็จ · 2 ใช้งานผิดหรือด
             · 130/143 ถูกยกเลิก · อื่น ๆ = CLI ปลายทางล้มเหลว
 EOF
 }
-
-die()  { echo "ask: $*" >&2; exit 2; }
-warn() { echo "ask: คำเตือน: $*" >&2; }
 
 # พิมพ์เนื้อหาไฟล์เป็น UTF-8 · return 3 = binary, 4 = encoding ไม่รองรับ, อื่น ๆ = อ่านไม่สำเร็จ
 read_attachment() {
@@ -100,7 +123,7 @@ TIMEOUT="${ASK_TIMEOUT:-900}"
 OUT=""
 RAW=0
 ROLE=""
-WEB="${GPT_WEB_SEARCH:-disabled}"
+WEB=disabled   # ปิดเสมอ เว้นใส่ --web รายครั้ง (ไม่อ่าน GPT_WEB_SEARCH จากค่าตั้งหรือ environment)
 while [ $# -gt 0 ]; do
   case "$1" in
     -f|-L|-i|-m|-e|-t|-o|--role|--no-law)
@@ -160,7 +183,6 @@ fi
 FULL+="$PROMPT"
 DOC_TEXT=""    # prompt + เนื้อหา -f สำหรับด่านตัวบท (ไม่รวม preamble และบทบาท)
 LAW_TEXT=""    # เนื้อหา -L
-USER_TEXT="$PROMPT"   # ทุกอย่างที่ผู้ใช้ส่ง (คำขอ ชื่อไฟล์ เนื้อหาไฟล์) สำหรับด่านนโยบาย · preamble และบทบาทเป็นของ plugin ไม่สแกน
 attach() {    # attach <ไฟล์> <ชนิด: doc|law>
   local f="$1" kind="$2" tag
   [ -f "$f" ] && [ -r "$f" ] || die "ไม่พบหรืออ่านไฟล์ไม่ได้: $f"
@@ -177,15 +199,25 @@ attach() {    # attach <ไฟล์> <ชนิด: doc|law>
   else
     DOC_TEXT+=$'\n'"$CONTENT"; tag=""
   fi
-  USER_TEXT+=$'\n'"$(basename -- "$f")"$'\n'"$CONTENT"
   # ส่งเฉพาะชื่อไฟล์: path เต็มอาจมีชื่อลูกความหรือชื่อบัญชีผู้ใช้
   FULL+=$'\n\n'"<file name=\"$(basename -- "$f")\"$tag>"$'\n'"$CONTENT"$'\n'"</file>"
 }
 for f in ${FILES[@]+"${FILES[@]}"}; do attach "$f" doc; done
 for f in ${LAWS[@]+"${LAWS[@]}"}; do attach "$f" law; done
 
-# ---------- ด่านนโยบายทีม strict: สแกนทุกครั้งที่ส่ง ไม่ว่าเปิดค้นเว็บหรือไม่ ----------
-PII_HITS="$(printf '%s' "$USER_TEXT" | python3 -I "$ROOT/council/tools/pii_scan.py" 2>/dev/null)" || PII_HITS="(สแกนไม่ได้ — ถือว่าไม่ผ่าน)"
+# ---------- ด่านนโยบายทีม strict: สแกน payload ฉบับที่จะส่งจริงทุกครั้ง ไม่ว่าเปิดค้นเว็บหรือไม่ ----------
+# เขียน payload ลงไฟล์ครั้งเดียว · ตัวสแกนอ่านไฟล์นั้น · ส่วน call ด้านล่างส่งไฟล์เดียวกัน (ไม่มี pipe ที่ล้มกลางทางแล้วผ่านเงียบ)
+TMPD="$(mktemp -d "${TMPDIR:-/tmp}/ask.XXXXXX")" || die "mktemp ล้มเหลว"
+if [ "${ASK_KEEP_TMP:-0}" = 1 ]; then
+  warn "ASK_KEEP_TMP=1: เก็บไฟล์ชั่วคราวไว้ที่ $TMPD (ไม่ลบ)"
+else
+  trap 'rm -rf "$TMPD"' EXIT
+fi
+PAYLOAD="$TMPD/prompt.txt"
+printf '%s' "$FULL" > "$PAYLOAD" || die "เขียน payload ชั่วคราวไม่สำเร็จ — ไม่ส่งงาน"
+[ "$(wc -c < "$PAYLOAD" | tr -d ' ')" = "$(printf '%s' "$FULL" | wc -c | tr -d ' ')" ] || die "payload ชั่วคราวไม่ครบ — ไม่ส่งงาน"
+[ -n "$PY" ] || die "ไม่พบ python3 สำหรับตัวสแกน — ไม่ส่งงาน"
+PII_HITS="$("$PY" -I "$ROOT/council/tools/pii_scan.py" < "$PAYLOAD" 2>/dev/null)" || PII_HITS="(สแกนไม่ได้ — ถือว่าไม่ผ่าน)"
 [ -z "$PII_HITS" ] || die "นโยบายทีม strict: พบข้อมูลที่อาจระบุตัวบุคคลในคำขอหรือไฟล์แนบ: ${PII_HITS} — ไม่ส่งงาน · ปิดชื่อด้วยรหัสแทน (นาย A · น.ส. B · บริษัท X-1 ไม่ต่อท้ายจำกัด) และตัดเลขบัตร โทร อีเมล บัญชี เลขคดี แล้วส่งใหม่ (สกิล team-rules ข้อ 2)"
 POLICY_GATE="strict · pii_scan ผ่าน"
 
@@ -204,7 +236,7 @@ if [ "$exempt_role" -eq 1 ]; then
 else
   # ส่งทาง stdin คั่นด้วย NUL · pipefail: ฝั่งส่งข้อมูลล้มกลางทาง = ตรวจไม่ได้
   GATE_OUT="$(set -o pipefail; { printf '%s\n%s' "$PROMPT" "$DOC_TEXT"; printf '\0'; printf '%s' "$LAW_TEXT"; } \
-              | python3 -I "$ROOT/council/tools/lawgate.py" - 2>&1)"; GRC=$?
+              | "$PY" -I "$ROOT/council/tools/lawgate.py" - 2>&1)"; GRC=$?
   GATE_DETAIL="$(printf '%s\n' "$GATE_OUT" | sed '1d' | tr '\n' ' ')"
   # ข้ามด่าน: บันทึกเหตุผลลงบัญชีก่อนส่งงาน · บันทึกไม่ได้ = ไม่ส่ง
   record_bypass() {
@@ -237,19 +269,12 @@ fi
 LOGDIR="$LOGBASE/$(date +%Y-%m-%d)"
 mkdir -p "$LOGDIR" || die "สร้างโฟลเดอร์ log ไม่ได้: $LOGDIR"
 LOG="$LOGDIR/$(date +%H%M%S)-$PROVIDER-$$.md"
-TMPD="$(mktemp -d "${TMPDIR:-/tmp}/ask.XXXXXX")" || die "mktemp ล้มเหลว"
-if [ "${ASK_KEEP_TMP:-0}" = 1 ]; then
-  warn "ASK_KEEP_TMP=1: เก็บไฟล์ชั่วคราวไว้ที่ $TMPD (ไม่ลบ)"
-else
-  trap 'rm -rf "$TMPD"' EXIT
-fi
 # CLI รันใน workspace ว่าง ไม่ใช่ในโปรเจกต์ → โมเดลไม่เห็นเอกสารจริงหรือ log
 WORK="$TMPD/work"
 mkdir "$WORK" || die "สร้าง workspace ไม่ได้"
 RESP="$TMPD/response.txt"
 ERRLOG="$TMPD/stderr.txt"
 : > "$RESP"
-printf '%s' "$FULL" > "$TMPD/prompt.txt" || die "เขียน prompt ชั่วคราวไม่สำเร็จ"
 START=$(date +%s)
 
 # ---------- call ----------
@@ -269,7 +294,7 @@ for feat in apps plugins remote_plugin computer_use browser_use browser_use_exte
   cmd+=(-c "features.$feat=false")
 done
 [ -n "$EFFORT" ] && cmd+=(-c "model_reasoning_effort=\"$EFFORT\"")
-(cd "$WORK" && exec "$RUNNER" "$TIMEOUT" "${cmd[@]}" -) < "$TMPD/prompt.txt" > "$ERRLOG" 2>&1 &
+(cd "$WORK" && exec "$RUNNER" "$TIMEOUT" "${cmd[@]}" -) < "$PAYLOAD" > "$ERRLOG" 2>&1 &
 CHILD=$!
 wait "$CHILD"
 RC=$?
@@ -284,7 +309,7 @@ fi
 # ---------- ลิมิต: สแกนเฉพาะเมื่อล้มหรือ timeout · ไม่เปลี่ยน exit code ----------
 LIMIT_HIT=""
 if [ "$RC" -ne 0 ]; then
-  LIMIT_HIT="$(python3 -I "$ROOT/council/tools/limitscan.py" "$ERRLOG" --tail 40 2>/dev/null | head -1)"
+  LIMIT_HIT="$("$PY" -I "$ROOT/council/tools/limitscan.py" "$ERRLOG" --tail 40 2>/dev/null | head -1)"
 fi
 
 # ---------- write log ----------
