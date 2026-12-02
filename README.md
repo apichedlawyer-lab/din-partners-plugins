@@ -25,7 +25,7 @@ repo นี้เป็น plugin marketplace ชื่อ `din-partners` · ม
 
 ต้องมีก่อน:
 1. Claude Code (แอป Claude แท็บ Code หรือ CLI `claude`)
-2. บัญชี GitHub ที่เป็นสมาชิก Organization ของสำนักงาน และได้สิทธิ์อ่าน repo นี้
+2. บัญชี GitHub ที่ได้สิทธิ์อ่าน repo นี้ (ช่วงทดลองเจ้าของเพิ่มเป็น collaborator · หลังย้ายไป Organization ใช้สิทธิ์สมาชิก)
 3. GitHub CLI login แล้ว: `gh auth login` จากนั้น `gh auth setup-git`
 4. แอป ChatGPT และ login Codex ด้วยบัญชีของตนเอง:
 
@@ -39,10 +39,10 @@ repo นี้เป็น plugin marketplace ชื่อ `din-partners` · ม
 { "env": { "CLAUDE_CODE_PLUGIN_PREFER_HTTPS": "1" } }
 ```
 
-ติดตั้ง:
+ติดตั้ง (repo อยู่ในบัญชี `apichedlawyer-lab` ชั่วคราว · ย้ายไป Organization ของสำนักงานแล้วจะแจ้งคำสั่งใหม่):
 
 ```bash
-claude plugin marketplace add <ชื่อองค์กร>/din-partners-plugins
+claude plugin marketplace add apichedlawyer-lab/din-partners-plugins
 ```
 
 ```bash
