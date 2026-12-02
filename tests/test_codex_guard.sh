@@ -4,15 +4,16 @@ G="$(cd "$(dirname "$0")/.." && pwd)/plugins/din-legal/hooks/codex_guard.py"
 fail=0; n=0
 t() {
   local exp="$1" c="$2" r d
-  r="$(python3 -c 'import json,sys; print(json.dumps({"tool_name":"Bash","tool_input":{"command":sys.argv[1]}}))' "$c" | python3 "$G")"
+  r="$(python3 -c 'import json,sys; print(json.dumps({"tool_name":"Bash","tool_input":{"command":sys.argv[1]}}))' "$c" | python3 "$G")"; rc=$?
   d=allow; case "$r" in *'"deny"'*) d=DENY ;; esac
   n=$((n+1))
+  if [ "$rc" -ne 0 ]; then fail=$((fail+1)); printf 'FAIL hook exit %s | %s\n' "$rc" "$c"; return; fi
   if [ "$d" != "$exp" ]; then fail=$((fail+1)); printf 'FAIL ต้องได้ %s ได้ %s | %s\n' "$exp" "$d" "$(printf '%s' "$c" | tr '\n' '⏎')"; fi
 }
 raw() {  # raw <ต้องได้> <ข้อมูล JSON ดิบ> <ชื่อกรณี>
   local exp="$1" r d
-  r="$(printf '%s' "$2" | python3 "$G")"; d=allow; case "$r" in *'"deny"'*) d=DENY ;; esac
-  n=$((n+1)); [ "$d" = "$exp" ] || { fail=$((fail+1)); echo "FAIL $3"; }
+  r="$(printf '%s' "$2" | python3 "$G")"; rc=$?; d=allow; case "$r" in *'"deny"'*) d=DENY ;; esac
+  n=$((n+1)); [ "$rc" -eq 0 ] && [ "$d" = "$exp" ] || { fail=$((fail+1)); echo "FAIL $3 (exit $rc ได้ $d)"; }
 }
 # ต้องบล็อก
 t DENY 'codex exec "hello"'
@@ -34,6 +35,15 @@ t DENY 'env -u HOME codex exec x'
 t DENY 'if true; then codex exec x; fi'
 t DENY '{ codex exec x; }'
 t DENY 'codex'
+t DENY "$(printf 'echo ready\ncodex exec x')"
+t DENY '>/dev/null codex exec x'
+t DENY '2>/dev/null codex exec x'
+t DENY 'codex exec x 2>&1 >/dev/null'
+t DENY "$(printf 'cat <<EOF\n$(codex exec x)\nEOF')"
+t DENY 'CODEX.EXE exec x'
+t DENY 'Codex exec x'
+t DENY 'echo "$(codex exec x)"'
+t DENY "$(printf 'a=1 \\\ncodex exec x')"
 # ต้องอนุญาต
 t allow 'codex login'
 t allow '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex login'
@@ -47,9 +57,17 @@ t allow 'ls ~/.codex'
 t allow 'echo $CODEX_BIN'
 t allow 'git commit -m "กัน codex exec ตรง"'
 t allow 'ls -la'
+t allow "printf '%s\n' '\$(codex exec x)'"
+t allow 'echo hi # $(codex exec x)'
+t allow "$(printf "cat <<'EOF'\n\$(codex exec x)\nEOF")"
+t allow "$(printf 'cat <<EOF\nตัวอย่าง codex exec x\nEOF')"
+t allow 'codex login 2>/dev/null'
 # ข้อมูล hook ผิดรูป
 raw DENY '{bad json' 'JSON เสียต้องบล็อก'
 raw DENY '{"tool_input":{"command":123}}' 'command ไม่ใช่ข้อความต้องบล็อก'
 raw allow '{}' 'ไม่มีคำสั่งต้องอนุญาต'
+raw DENY '{"tool_input":1}' 'tool_input ผิดชนิดต้องบล็อก'
+raw DENY '[1,2]' 'JSON ไม่ใช่ object ต้องบล็อก'
+raw DENY '{"tool_input":{"command":"codex exec \"x"}}' 'quote ไม่ปิดที่มี codex ต้องบล็อก'
 echo "codex_guard: $((n-fail))/$n ผ่าน"
 [ "$fail" -eq 0 ]

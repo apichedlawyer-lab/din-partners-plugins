@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/bash -p
 # scripts/ask — ส่ง prompt หนึ่งครั้งไปยัง ChatGPT (Codex CLI) แบบ non-interactive · ฉบับทีม DIN & PARTNERS (plugin din-legal)
 # ดัดแปลงจาก bin/ask ของระบบเดิม (2 ธ.ค. 2569): ตัด Gemini · ใส่ด่านนโยบายทีม · log อยู่ในบ้านของผู้ใช้ ไม่อยู่ในโฟลเดอร์ plugin
 # ด่านนโยบายทีม (council/team-policy.conf):
@@ -10,7 +10,10 @@
 set -u
 umask 077   # กันผู้ใช้อื่นบนเครื่องอ่าน log
 # กันฟังก์ชันที่ส่งมาทาง environment (BASH_FUNC_*) ทับคำสั่งที่ด่านใช้
-unset -f python3 command cat file iconv basename dirname sed tr grep head tail mkdir mktemp date cp rm printf echo wc 2>/dev/null || true
+# รันตรง: bash -p ไม่รับฟังก์ชันจาก environment และไม่อ่าน CDPATH · รันผ่าน `bash scripts/ask`: ลบฟังก์ชันที่ด่านใช้ แล้วหยุดถ้ายังเหลือฟังก์ชันใด
+unset -f python3 command cat file iconv basename dirname sed tr grep head tail mkdir mktemp date cp rm printf echo wc cd pwd declare 2>/dev/null || true
+unset CDPATH
+if [ -n "$(declare -F)" ]; then echo "ask: พบฟังก์ชัน shell ที่ส่งมาทาง environment — ไม่ส่งงาน (รัน scripts/ask ตรง ไม่ผ่าน bash ที่มีฟังก์ชัน)" >&2; exit 2; fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RUNNER="$ROOT/scripts/_run_with_timeout"
