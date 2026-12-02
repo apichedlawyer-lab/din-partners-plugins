@@ -69,6 +69,10 @@ claude plugin marketplace update din-partners
 
 ## ข้อจำกัดที่ทราบ
 
+- ด่านใน `scripts/ask` และ hook ออกแบบมากันความผิดพลาดของ Claude และของผู้ใช้ ไม่ได้กันผู้ใช้เครื่องที่ตั้งใจหลบเลี่ยง (ผู้ใช้เปิด Terminal เรียก `codex` เองได้อยู่แล้ว) · การปฏิบัติตามกติกาทีมเป็นหน้าที่ของสมาชิก
+- `scripts/ask` ต้องรันตรง (ไม่ผ่านคำสั่ง `bash scripts/ask`) เพราะใช้ privileged mode ของ bash กันฟังก์ชันจาก environment
+- hook ไม่รองรับไวยากรณ์ `$'...'` และ heredoc ที่ไม่มีบรรทัดปิดในคำสั่งที่มีคำว่า codex จึงบล็อกไว้ก่อน · คำสั่งที่มี wrapper (เช่น `command echo codex`) ถูกบล็อกเกินโดยตั้งใจ
+- ชุดทดสอบ: `bash tests/test_ask.sh` (ใช้ Codex จำลอง ไม่ส่งข้อมูลออก) · `bash tests/test_codex_guard.sh`
 - ทดสอบแล้วบน macOS เท่านั้น · Windows ยังไม่ได้ทดสอบ (hook เรียก `python3`)
 - บัญชี ChatGPT ของสมาชิกต้องใช้รุ่น `gpt-6.1-sol` ได้ ถ้าไม่ได้ให้ตั้ง `GPT_MODEL` ในค่าส่วนตัว
 - บัญชี Claude ของสมาชิกต้องมีสิทธิ์ใช้รุ่น Fable 5.1 และ 5.2 สำหรับ agent `fable51` `fable52`

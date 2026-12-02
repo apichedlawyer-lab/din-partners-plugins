@@ -44,6 +44,13 @@ t DENY 'CODEX.EXE exec x'
 t DENY 'Codex exec x'
 t DENY 'echo "$(codex exec x)"'
 t DENY "$(printf 'a=1 \\\ncodex exec x')"
+t DENY "$(printf 'co\\\ndex exec x')"
+t DENY "\$'codex' exec x"
+t DENY "$(printf "cat <<'E\"OF'\nsafe\nE\"OF\ncodex exec x")"
+t DENY "$(printf 'echo "$( # )\ncodex exec x\n)"')"
+t DENY "$(printf 'cat <<EOF\nไม่มีบรรทัดปิด codex exec x')"
+t DENY "command echo 'codex'"
+t DENY 'cat <<< x; codex exec y'
 # ต้องอนุญาต
 t allow 'codex login'
 t allow '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex login'
@@ -62,6 +69,8 @@ t allow 'echo hi # $(codex exec x)'
 t allow "$(printf "cat <<'EOF'\n\$(codex exec x)\nEOF")"
 t allow "$(printf 'cat <<EOF\nตัวอย่าง codex exec x\nEOF')"
 t allow 'codex login 2>/dev/null'
+t allow "$(printf "cat <<'E\"OF'\ncodex exec x\nE\"OF")"
+t allow 'cat <<< "codex exec x"'
 # ข้อมูล hook ผิดรูป
 raw DENY '{bad json' 'JSON เสียต้องบล็อก'
 raw DENY '{"tool_input":{"command":123}}' 'command ไม่ใช่ข้อความต้องบล็อก'

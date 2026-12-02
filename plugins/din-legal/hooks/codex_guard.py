@@ -9,17 +9,20 @@
   - ข้ามตัวแปร environment · คำสำคัญ (if then do { ! ...) · redirection นำหน้าคำสั่ง (>/dev/null 2>&1 ...)
   - คำสั่งที่ขึ้นต้นด้วย wrapper (command exec env nohup time sudo xargs nice stdbuf timeout builtin) ตรวจทุกคำจนจบคำสั่งย่อย
   ชื่อโปรแกรมในตำแหน่งคำสั่งเป็น codex / codex.exe (ไม่แยกตัวพิมพ์) / $CODEX_BIN = บล็อก
+  $'...' และ $"..." heredoc ที่ไม่มีบรรทัดปิด = แยกไม่ได้ จึงบล็อกเมื่อคำสั่งมีคำว่า codex
+  wrapper ที่มีคำว่า codex เป็นอาร์กิวเมนต์ (เช่น command echo codex) ถูกบล็อกด้วย โดยตั้งใจเลือกบล็อกเกินแทนปล่อยหลุด
   เว้น codex login · logout · --version · -V · --help · -h
 อ่านข้อมูล hook ไม่ได้ · ข้อมูลผิดชนิด · แยกคำสั่งที่มีคำว่า codex ไม่ได้ · hook ล้มด้วยเหตุใดก็ตาม = บล็อก (fail-closed)
 คำสั่งที่ไม่มีคำว่า codex เลย (ไม่แยกตัวพิมพ์ หลังตัดเครื่องหมายคำพูดและ backslash) = อนุญาตทันที
-ข้อจำกัด: ชื่อโปรแกรมที่สร้างขณะรัน (eval ตัวแปรอื่น สคริปต์อื่น alias) ตรวจไม่ได้ · ด่านหลักคือ scripts/ask
+ขอบเขต: กันการเรียก codex ตรงจากคำสั่งที่ Claude สร้าง ไม่ได้ออกแบบให้ทนการหลบเลี่ยงโดยเจตนาของผู้ใช้เครื่อง (ผู้ใช้เปิด Terminal เรียก codex เองได้อยู่แล้ว)
+  ชื่อโปรแกรมที่สร้างขณะรัน (eval ตัวแปรอื่น สคริปต์อื่น alias) ตรวจไม่ได้ · ด่านหลักคือ scripts/ask
 """
 import json
 import re
 import sys
 
 SEP_OPS = {";", "&&", "||", "|", "&", "(", ")", "\n", ";;", "|&"}
-REDIR_OPS = {">", ">>", "<", "<<", "<<-", "&>", "&>>", ">&", "<&", "<>", ">|"}
+REDIR_OPS = {">", ">>", "<", "<<", "<<-", "<<<", "&>", "&>>", ">&", "<&", "<>", ">|"}
 OPS = sorted(SEP_OPS | REDIR_OPS, key=len, reverse=True)
 WRAPPERS = {"command", "exec", "env", "nohup", "time", "sudo", "xargs", "nice", "stdbuf", "timeout", "builtin"}
 KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "{", "}", "!", "[[", "]]"}
@@ -46,6 +49,10 @@ def paren_body(s, i):
             continue
         elif c in "'\"":
             quote = c
+        elif c == "#" and (j == i or s[j - 1] in " \t\n;&|("):
+            while j < len(s) and s[j] != "\n":
+                j += 1
+            continue
         elif c == "(":
             depth += 1
         elif c == ")":
@@ -86,6 +93,34 @@ def expansions(text):
             continue
         i += 1
     return out
+
+
+def unquote_word(raw):
+    """ตัด quote ของคำตามกติกา Bash (ใช้กับ delimiter ของ heredoc) · คืน (คำ, มี quote หรือไม่)"""
+    out, i, quoted = [], 0, False
+    while i < len(raw):
+        c = raw[i]
+        if c == "'":
+            j = raw.find("'", i + 1)
+            if j == -1:
+                raise ValueError("single quote ใน delimiter ไม่ปิด")
+            out.append(raw[i + 1:j]); quoted = True; i = j + 1
+        elif c == '"':
+            j = i + 1
+            while j < len(raw) and raw[j] != '"':
+                if raw[j] == "\\" and j + 1 < len(raw) and raw[j + 1] in '"\\$`':
+                    j += 1
+                out.append(raw[j]); j += 1
+            if j >= len(raw):
+                raise ValueError("double quote ใน delimiter ไม่ปิด")
+            quoted = True; i = j + 1
+        elif c == "\\":
+            if i + 1 < len(raw):
+                out.append(raw[i + 1])
+            quoted = True; i += 2
+        else:
+            out.append(c); i += 1
+    return "".join(out), quoted
 
 
 def lex(cmd):
@@ -143,6 +178,8 @@ def lex(cmd):
                 raise ValueError("double quote ไม่ปิด")
             in_word, i = True, j + 1
             continue
+        if cmd.startswith("$'", i) or cmd.startswith('$"', i):
+            raise ValueError("ไม่รองรับ $'...' หรือ $\"...\" ในคำสั่งที่มีคำว่า codex")
         if cmd.startswith("$(", i) and not cmd.startswith("$((", i):
             body, i = paren_body(cmd, i + 2)
             subs.append(body)
@@ -168,14 +205,17 @@ def lex(cmd):
             tokens.append(("op", "\n"))
             i += 1
             for delim, quoted, strip_tabs in heredocs:  # เนื้อ heredoc เริ่มบรรทัดถัดไป
-                body = []
+                body, closed = [], False
                 while i < n:
                     end = cmd.find("\n", i)
                     line = cmd[i:] if end == -1 else cmd[i:end]
                     i = n if end == -1 else end + 1
                     if (line.lstrip("\t") if strip_tabs else line) == delim:
+                        closed = True
                         break
                     body.append(line)
+                if not closed:
+                    raise ValueError(f"ไม่พบบรรทัดปิด heredoc ({delim})")
                 if not quoted:
                     subs.extend(expansions("\n".join(body)))
             heredocs = []
@@ -188,21 +228,30 @@ def lex(cmd):
             if op in ("<<", "<<-"):
                 while i < n and cmd[i] in " \t":
                     i += 1
-                j = i
-                while j < n and cmd[j] not in " \t\n;&|()<>":
+                j, q = i, None
+                while j < n and (q or cmd[j] not in " \t\n;&|()<>"):
+                    if q:
+                        if cmd[j] == q:
+                            q = None
+                    elif cmd[j] in "'\"":
+                        q = cmd[j]
+                    elif cmd[j] == "\\":
+                        j += 1
                     j += 1
                 raw = cmd[i:j]
                 if not raw:
                     raise ValueError("heredoc ไม่มี delimiter")
-                quoted = any(q in raw for q in "'\"\\")
-                tokens.append(("word", re.sub(r"[\"'\\]", "", raw)))
-                heredocs.append((re.sub(r"[\"'\\]", "", raw), quoted, op == "<<-"))
+                delim, quoted = unquote_word(raw)
+                tokens.append(("word", delim))
+                heredocs.append((delim, quoted, op == "<<-"))
                 i = j
             continue
         cur.append(c)
         in_word = True
         i += 1
     flush()
+    if heredocs:
+        raise ValueError("heredoc ไม่มีเนื้อหาหรือบรรทัดปิด")
     return tokens, subs
 
 
@@ -283,7 +332,7 @@ def main():
     cmd = tool_input.get("command", "")
     if not isinstance(cmd, str):
         return deny("codex_guard: ข้อมูลคำสั่งไม่ใช่ข้อความ จึงไม่อนุญาต")
-    if "codex" not in re.sub(r"[\"'\\]", "", cmd).lower():
+    if "codex" not in re.sub(r"[\"'\\$]", "", cmd.replace("\\\n", "")).lower():
         return 0
     try:
         if blocked(cmd):

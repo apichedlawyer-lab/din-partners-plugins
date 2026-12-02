@@ -46,9 +46,13 @@ blocked "ค่าส่วนตัวพยายามนิยามฟั�
 rm "$HOME/.config/din-legal/council.conf"
 blocked "ฟังก์ชัน python3 ทาง environment" bash -c 'python3() { cat >/dev/null; }; export -f python3; "$0" gpt --no-law x "นายสมชาย ใจดี"' "$A"
 blocked "ฟังก์ชัน python3 ทาง environment + รันผ่าน bash" bash -c 'python3() { cat >/dev/null; }; export -f python3; bash "$0" gpt --no-law x "นายสมชาย ใจดี"' "$A"
-mkdir -p "$T/fakeroot/council/tools"; printf 'ASK_POLICY=strict\n' > "$T/fakeroot/council/team-policy.conf"; printf 'import sys\nsys.stdin.read()\n' > "$T/fakeroot/council/tools/pii_scan.py"
-blocked "ฟังก์ชัน pwd ชี้ ROOT ไปที่อื่น" bash -c 'pwd() { echo "$1"; }; export -f pwd; "$0" gpt --no-law x "นายสมชาย ใจดี"' "$A" "$T/fakeroot"
-blocked "ฟังก์ชัน pwd + รันผ่าน bash" bash -c 'pwd() { echo "'"$T"'/fakeroot"; }; export -f pwd; bash "$0" gpt --no-law x "นายสมชาย ใจดี"' "$A"
+# fakeroot = สำเนา plugin ที่ใช้งานได้ครบ แต่ตัวสแกนปล่อยทุกอย่าง · กรณีควบคุมต้องเรียก Codex จำลองได้ จึงพิสูจน์ว่ากรณีโจมตีถูกกันด้วยด่าน ไม่ใช่เพราะ fakeroot เสีย
+cp -R "$P" "$T/fakeroot"; printf 'import sys\nsys.stdin.read()\n' > "$T/fakeroot/council/tools/pii_scan.py"
+before="$(calls)"; "$T/fakeroot/scripts/ask" gpt --no-law x "นายสมชาย ใจดี" >/dev/null 2>&1; n=$((n+1))
+[ "$(calls)" = "$((before+1))" ] || { fail=$((fail+1)); echo "FAIL กรณีควบคุม: fakeroot ต้องเรียก Codex จำลองได้"; }
+blocked "ฟังก์ชัน pwd ชี้ ROOT ไป fakeroot (รันตรง)" env FR="$T/fakeroot" bash -c 'pwd() { builtin echo "$FR"; }; export -f pwd; "$0" gpt --no-law x "นายสมชาย ใจดี"' "$A"
+blocked "ฟังก์ชัน unset declare pwd + รันผ่าน bash" env FR="$T/fakeroot" bash -c 'unset() { :; }; declare() { :; }; pwd() { builtin echo "$FR"; }; export -f unset declare pwd; bash "$0" gpt --no-law x "นายสมชาย ใจดี"' "$A"
+blocked "รันผ่าน bash แม้ข้อความสะอาด" bash "$A" gpt --no-law x "คำถามทั่วไป"
 cp -R "$P" "$T/pre"; printf '\nติดต่อ นายสมชาย ใจดี\n' >> "$T/pre/council/preamble.md"
 blocked "ข้อมูลบุคคลใน preamble" "$T/pre/scripts/ask" gpt --no-law x "คำถามทั่วไป"
 cp -R "$P" "$T/role"; printf '\nอ้างอิง นายสมชาย ใจดี\n' >> "$T/role/council/roles/auditor.md"
@@ -59,6 +63,8 @@ cp -R "$P" "$T/scanmissing"; rm "$T/scanfail/council/tools/pii_scan.py" "$T/scan
 blocked "ไม่มีตัวสแกน" "$T/scanmissing/scripts/ask" gpt --no-law x "คำถามทั่วไป"
 mkdir -p "$T/badbin"; printf '#!/bin/sh\ncat >/dev/null\n' > "$T/badbin/python3"; chmod +x "$T/badbin/python3"
 blocked "python3 ปลอมใน PATH" env PATH="$T/badbin:$PATH" "$A" gpt --no-law x "นายสมชาย ใจดี"
+before="$(calls)"; env FR="$T/fakeroot" bash -c 'exit() { :; }; echo() { :; }; pwd() { builtin printf "%s\n" "$FR"; }; export -f exit echo pwd; bash "$0" gpt --no-law x "นายสมชาย ใจดี"' "$A" >/dev/null 2>&1; rc=$?; n=$((n+1))
+{ [ "$rc" -ne 0 ] && [ "$(calls)" = "$before" ]; } || { fail=$((fail+1)); echo "FAIL exit/echo ถูกทับ + รันผ่าน bash (exit $rc)"; }
 # ---- ทางผ่าน ----
 printf 'ข้อเท็จจริง: นาย A ขายที่ดินให้ บริษัท X-1 เมื่อ 1 ม.ค. 2569\n' > facts.md
 printf 'มาตรา 456 การซื้อขายอสังหาริมทรัพย์ ถ้ามิได้ทำเป็นหนังสือ...\n' > law.md

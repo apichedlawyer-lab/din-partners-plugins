@@ -8,9 +8,17 @@
 # ด่านตัวบท: คำขอที่อ้างมาตราหรือฎีกาต้องแนบข้อความต้นทางด้วย -L (council/tools/lawgate.py) · ข้ามได้ด้วย --no-law "เหตุผล" ที่ลง log
 # คำตอบออกทาง stdout, error ออก stderr, และบันทึก prompt+คำตอบไว้ใน $COUNCIL_LOG_DIR/<วันที่>/ ทุกครั้ง (ค่าเริ่มต้น ~/council-logs)
 set -u
+IFS=$' \t\n'
+# ต้องรันใน privileged mode จาก shebang (bash -p ไม่รับฟังก์ชันจาก environment) · เรียกผ่าน `bash scripts/ask` = หยุด
+# ถ้า echo หรือ exit ถูกทับด้วยฟังก์ชัน การขยาย ${…:?} ซึ่งฟังก์ชันทับไม่ได้จะหยุด shell แทน
+case $- in
+  *p*) ;;
+  *) echo "ask: ต้องรัน scripts/ask ตรง ไม่ผ่านคำสั่ง bash — ไม่ส่งงาน" >&2; exit 2
+     __din_need_p=; : "${__din_need_p:?ask: ต้องรัน scripts/ask ตรง ไม่ผ่านคำสั่ง bash — ไม่ส่งงาน}" ;;
+esac
 umask 077   # กันผู้ใช้อื่นบนเครื่องอ่าน log
 # กันฟังก์ชันที่ส่งมาทาง environment (BASH_FUNC_*) ทับคำสั่งที่ด่านใช้
-# รันตรง: bash -p ไม่รับฟังก์ชันจาก environment และไม่อ่าน CDPATH · รันผ่าน `bash scripts/ask`: ลบฟังก์ชันที่ด่านใช้ แล้วหยุดถ้ายังเหลือฟังก์ชันใด
+# ชั้นสำรอง (privileged mode ป้องกันอยู่แล้ว): ลบฟังก์ชันที่ด่านใช้ แล้วหยุดถ้ายังเหลือฟังก์ชันใด
 unset -f python3 command cat file iconv basename dirname sed tr grep head tail mkdir mktemp date cp rm printf echo wc cd pwd declare 2>/dev/null || true
 unset CDPATH
 if [ -n "$(declare -F)" ]; then echo "ask: พบฟังก์ชัน shell ที่ส่งมาทาง environment — ไม่ส่งงาน (รัน scripts/ask ตรง ไม่ผ่าน bash ที่มีฟังก์ชัน)" >&2; exit 2; fi
