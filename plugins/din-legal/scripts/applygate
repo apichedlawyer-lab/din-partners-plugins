@@ -1,0 +1,184 @@
+#!/bin/bash
+# scripts/applygate — โฟลเดอร์แยกและตัวตรวจความตรงกันของด่านตรวจการปรับบทก่อนถึงผู้ใช้
+# (docs/ด่านตรวจการปรับบท.md · 12 พ.ย. 2569 · ฉบับ 2 หลัง ChatGPT ค้าน: ผูกทุกขั้นด้วย SHA-256 และสงวนชื่อไฟล์ผล)
+#
+#   scripts/applygate own <ไฟล์หลักฐาน>...
+#       ขั้น ก: โฟลเดอร์ W มี apply-check.md (บทบาท) + ไฟล์หลักฐาน · ผู้ตรวจเขียน W/apply-own.md (ยังไม่เห็นผลงาน)
+#   scripts/applygate seal <โฟลเดอร์ W หรือ V>
+#       ตรึงผลของผู้ตรวจทันทีที่เขียนเสร็จ (own → apply-own.md · check → apply-result.md) และตรวจว่าไฟล์ที่ให้ไปไม่ถูกแก้
+#   scripts/applygate check <โฟลเดอร์ W ที่ตรึงแล้ว> --work <ผลงาน>... [--ref <ไฟล์อ้างอิง>...] --evidence <ไฟล์หลักฐาน>...
+#       ขั้น ข: โฟลเดอร์ V มีบทบาท + apply-own.md ที่ตรึงแล้ว + หลักฐานชุดเดียวกับขั้น ก (ต้องตรงทั้งชื่อและ SHA-256) + ผลงาน/<ไฟล์>
+#       --ref = ไฟล์ประกอบของรอบตรวจซ้ำ (ผลรอบแรกและตารางรวม) วางใน อ้างอิง/ ไม่นับเป็นผลงาน
+#   scripts/applygate verify <โฟลเดอร์ W หรือ V ที่ตรึงแล้ว> [--copy <สำเนาผลในแฟ้ม>] [--work <ผลงานฉบับปัจจุบัน>...]
+#       ตรวจว่าผลที่ตรึงไม่ถูกแก้ · สำเนาในแฟ้มตรงกับผลที่ผู้ตรวจเขียน · ผลงานปัจจุบันยังเป็นฉบับที่ตรวจ
+#       ระบุ --work แล้วต้องระบุผลงานครบทุกไฟล์ในชุดที่ตรวจ · ธงที่ไม่มีไฟล์ตามหลังถูกปฏิเสธ
+#
+# ไฟล์หลักฐาน = ชุดข้อเท็จจริง ประเด็น และตัวบทที่ผ่านตรวจแล้ว (เช่น 01-evidence.md หรือ 01-facts.md + 01-law.md) และไฟล์คำนวณถ้ามี
+# ทุกโฟลเดอร์มี _gate.tsv (ชนิด<TAB>sha256<TAB>ชื่อไฟล์) · พิมพ์พาธโฟลเดอร์ชั่วคราว (นอก Drive) ทาง stdout
+# exit 0 = ผ่าน · 2 = ใช้ไม่ถูก ไฟล์ขาด หรือความตรงกันเสีย · 3 = (verify) ผลงานเปลี่ยนหลังตรวจ ต้องตรวจซ้ำประเด็นที่แก้
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROLE="$ROOT/council/roles/apply-check.md"
+RESERVED="apply-check.md apply-own.md apply-result.md _gate.tsv ผลงาน อ้างอิง"
+USAGE="ใช้: scripts/applygate own <หลักฐาน>... | seal <โฟลเดอร์> | check <โฟลเดอร์ขั้น ก> --work <ผลงาน>... --evidence <หลักฐาน>... | verify <โฟลเดอร์> [--copy <สำเนาผล>] [--work <ผลงาน>...]"
+die() { echo "applygate: $*" >&2; exit 2; }
+sha() { shasum -a 256 "$1" | awk '{print $1}'; }
+is_reserved() { local n; for n in $RESERVED; do [ "$1" = "$n" ] && return 0; done; return 1; }
+GATE=""
+put() { # put <ต้นทาง> <โฟลเดอร์ปลายทาง> <ชนิด> [ชื่อปลายทาง] — คัดลอกและบันทึก SHA-256 ลง $GATE
+  [ -s "$1" ] || die "ไม่พบไฟล์หรือไฟล์ว่าง: $1"
+  local n="${4:-$(basename "$1")}"
+  [ ! -e "$2/$n" ] || die "ชื่อไฟล์ซ้ำในโฟลเดอร์แยก: $n"
+  cp "$1" "$2/$n" || die "คัดลอกไม่สำเร็จ: $1"
+  printf '%s\t%s\t%s\n' "$3" "$(sha "$2/$n")" "$n" >> "$GATE"
+}
+check_input_name() { # ชื่อไฟล์ที่ผู้ใช้ส่งเข้ามาต้องไม่ชนกับชื่อบทบาทหรือชื่อไฟล์ผล
+  is_reserved "$(basename "$1")" && die "ชื่อไฟล์สงวนสำหรับบทบาทหรือผลของผู้ตรวจ ใช้เป็นหลักฐานหรือผลงานไม่ได้: $(basename "$1")"
+  return 0
+}
+gate_mode() { awk -F'\t' '$1=="mode"{print $2; exit}' "$1/_gate.tsv"; }
+out_name() { case "$1" in own) echo apply-own.md ;; check) echo apply-result.md ;; *) die "_gate.tsv ไม่มีโหมดที่รู้จัก" ;; esac; }
+path_of() { # path_of <โฟลเดอร์> <ชนิด> <ชื่อ>
+  case "$2" in work) echo "$1/ผลงาน/$3" ;; ref) echo "$1/อ้างอิง/$3" ;; *) echo "$1/$3" ;; esac
+}
+inputs_intact() { # ไฟล์ที่ให้ผู้ตรวจ (บทบาท หลักฐาน ข้อสรุปขั้น ก ผลงาน ไฟล์อ้างอิง) ต้องไม่ถูกแก้
+  local d="$1" kind h name p
+  while IFS=$'\t' read -r kind h name; do
+    case "$kind" in role|evidence|own|work|ref) ;; *) continue ;; esac
+    p="$(path_of "$d" "$kind" "$name")"
+    [ -f "$p" ] || die "ไฟล์ในโฟลเดอร์แยกหาย: $name"
+    [ "$(sha "$p")" = "$h" ] || die "ไฟล์ในโฟลเดอร์แยกถูกแก้หลังสร้าง: $name"
+  done < "$d/_gate.tsv"
+}
+sealed_sha() { awk -F'\t' '$1=="output"{print $2; exit}' "$1/_gate.tsv"; }
+need_gate() { [ -d "$1" ] && [ -s "$1/_gate.tsv" ] || die "ไม่ใช่โฟลเดอร์ของ applygate (ไม่มี _gate.tsv): $1"; }
+
+[ -s "$ROLE" ] || die "ไม่พบบทบาท: $ROLE"
+MODE="${1:-}"
+[ -n "$MODE" ] || die "$USAGE"
+shift
+case "$MODE" in
+  own)
+    [ $# -ge 1 ] || die "$USAGE"
+    for f in "$@"; do check_input_name "$f"; done
+    W="$(mktemp -d "${TMPDIR:-/tmp}/applygate-own.XXXXXX")" || die "mktemp ล้มเหลว"
+    GATE="$W/_gate.tsv"; printf 'mode\town\n' > "$GATE"
+    put "$ROLE" "$W" role
+    for f in "$@"; do put "$f" "$W" evidence; done
+    echo "$W"
+    ;;
+  seal)
+    [ $# -eq 1 ] || die "$USAGE"
+    D="${1%/}"; need_gate "$D"
+    OUT="$(out_name "$(gate_mode "$D")")"
+    [ -z "$(sealed_sha "$D")" ] || die "ตรึงแล้ว ตรึงซ้ำไม่ได้: $D"
+    [ -s "$D/$OUT" ] || die "ผู้ตรวจยังไม่ได้เขียนผล หรือไฟล์ว่าง: $OUT"
+    inputs_intact "$D"
+    printf 'output\t%s\t%s\n' "$(sha "$D/$OUT")" "$OUT" >> "$D/_gate.tsv"
+    echo "ตรึงแล้ว: $OUT $(sealed_sha "$D")"
+    ;;
+  check)
+    [ $# -ge 1 ] || die "$USAGE"
+    OWNDIR="${1%/}"; shift
+    case "$OWNDIR" in --work|--evidence) die "ต้องระบุโฟลเดอร์ขั้น ก ก่อน --work" ;; esac
+    need_gate "$OWNDIR"
+    [ "$(gate_mode "$OWNDIR")" = own ] || die "โฟลเดอร์นี้ไม่ใช่ขั้น ก: $OWNDIR"
+    S="$(sealed_sha "$OWNDIR")"
+    [ -n "$S" ] || die "ขั้น ก ยังไม่ได้ตรึง ให้รัน scripts/applygate seal ก่อน: $OWNDIR"
+    [ -s "$OWNDIR/apply-own.md" ] && [ "$(sha "$OWNDIR/apply-own.md")" = "$S" ] || die "apply-own.md ถูกแก้หลังตรึง: $OWNDIR"
+    inputs_intact "$OWNDIR"
+    WORKS=(); EVS=(); REFS=(); CUR=""; FLAG=""; PEND=1
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --work|--evidence|--ref)
+          [ "$PEND" -ge 1 ] || die "$FLAG ต้องมีไฟล์ตามหลัง"
+          FLAG="$1"; PEND=0
+          case "$1" in --work) CUR=w ;; --evidence) CUR=e ;; --ref) CUR=r ;; esac ;;
+        *) case "$CUR" in
+             w) WORKS+=("$1") ;;
+             e) EVS+=("$1") ;;
+             r) REFS+=("$1") ;;
+             *) die "ต้องระบุ --work --ref หรือ --evidence ก่อนไฟล์: $1" ;;
+           esac
+           PEND=$((PEND+1)) ;;
+      esac
+      shift
+    done
+    [ "$PEND" -ge 1 ] || die "$FLAG ต้องมีไฟล์ตามหลัง"
+    [ "${#WORKS[@]}" -ge 1 ] || die "ต้องมี --work อย่างน้อย 1 ไฟล์"
+    [ "${#EVS[@]}" -ge 1 ] || die "ต้องมี --evidence อย่างน้อย 1 ไฟล์"
+    for f in "${WORKS[@]}" "${EVS[@]}"; do check_input_name "$f"; done
+    [ "${#REFS[@]}" -eq 0 ] || for f in "${REFS[@]}"; do check_input_name "$f"; done
+    # หลักฐานของขั้น ข ต้องเป็นชุดเดียวกับขั้น ก ทั้งชื่อและ SHA-256
+    NOWN="$(awk -F'\t' '$1=="evidence"' "$OWNDIR/_gate.tsv" | wc -l | tr -d ' ')"
+    [ "${#EVS[@]}" -eq "$NOWN" ] || die "จำนวนไฟล์หลักฐานไม่ตรงกับขั้น ก (ขั้น ก $NOWN ไฟล์ · ขั้น ข ${#EVS[@]} ไฟล์)"
+    for f in "${EVS[@]}"; do
+      [ -s "$f" ] || die "ไม่พบไฟล์หรือไฟล์ว่าง: $f"
+      awk -F'\t' -v h="$(sha "$f")" -v n="$(basename "$f")" '$1=="evidence" && $2==h && $3==n {ok=1} END{exit ok?0:1}' "$OWNDIR/_gate.tsv" \
+        || die "หลักฐานต่างจากชุดที่ผู้ตรวจใช้ในขั้น ก: $(basename "$f")"
+    done
+    V="$(mktemp -d "${TMPDIR:-/tmp}/applygate-check.XXXXXX")" || die "mktemp ล้มเหลว"
+    GATE="$V/_gate.tsv"; printf 'mode\tcheck\n' > "$GATE"
+    mkdir "$V/ผลงาน" || die "สร้างโฟลเดอร์ผลงานไม่สำเร็จ"
+    put "$ROLE" "$V" role
+    put "$OWNDIR/apply-own.md" "$V" own apply-own.md
+    for f in "${EVS[@]}"; do put "$f" "$V" evidence; done
+    for f in "${WORKS[@]}"; do put "$f" "$V/ผลงาน" work; done
+    if [ "${#REFS[@]}" -ge 1 ]; then
+      mkdir "$V/อ้างอิง" || die "สร้างโฟลเดอร์อ้างอิงไม่สำเร็จ"
+      for f in "${REFS[@]}"; do put "$f" "$V/อ้างอิง" ref; done
+    fi
+    # เทียบสำเนาปลายทางกลับกับค่าที่ตรึงในขั้น ก (กันไฟล์ต้นทางเปลี่ยนระหว่างตรวจกับคัดลอก)
+    BAD=""
+    [ "$(sha "$V/apply-own.md")" = "$S" ] || BAD="apply-own.md"
+    while IFS=$'\t' read -r kind h name; do
+      [ "$kind" = evidence ] || continue
+      awk -F'\t' -v h="$h" -v n="$name" '$1=="evidence" && $2==h && $3==n {ok=1} END{exit ok?0:1}' "$OWNDIR/_gate.tsv" || BAD="$name"
+    done < "$V/_gate.tsv"
+    if [ -n "$BAD" ]; then rm -rf "$V"; die "สำเนาในโฟลเดอร์ขั้น ข ไม่ตรงกับฉบับที่ตรึงในขั้น ก (ไฟล์เปลี่ยนระหว่างคัดลอก): $BAD"; fi
+    echo "$V"
+    ;;
+  verify)
+    [ $# -ge 1 ] || die "$USAGE"
+    D="${1%/}"; shift; need_gate "$D"
+    OUT="$(out_name "$(gate_mode "$D")")"
+    S="$(sealed_sha "$D")"
+    [ -n "$S" ] || die "ยังไม่ได้ตรึงผล: $D"
+    [ -s "$D/$OUT" ] && [ "$(sha "$D/$OUT")" = "$S" ] || die "ผลของผู้ตรวจถูกแก้หลังตรึง: $OUT"
+    inputs_intact "$D"
+    rc=0; CUR=""; SAWW=0; FLAG=""; PEND=1; SEEN=$'\n'
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --copy|--work)
+          [ "$PEND" -ge 1 ] || die "$FLAG ต้องมีไฟล์ตามหลัง"
+          FLAG="$1"; PEND=0
+          case "$1" in --copy) CUR=c ;; --work) CUR=w; SAWW=1 ;; esac ;;
+        *) PEND=$((PEND+1))
+           case "$CUR" in
+             c) [ -s "$1" ] || die "ไม่พบสำเนาผล: $1"
+                [ "$(sha "$1")" = "$S" ] || die "สำเนาในแฟ้มต่างจากผลที่ผู้ตรวจเขียน: $1"
+                echo "สำเนาตรงกับผลที่ผู้ตรวจเขียน: $(basename "$1")" ;;
+             w) [ -s "$1" ] || die "ไม่พบผลงาน: $1"
+                BN="$(basename "$1")"
+                H="$(awk -F'\t' -v n="$BN" '$1=="work" && $3==n {print $2; exit}' "$D/_gate.tsv")"
+                [ -n "$H" ] || die "ผลงานนี้ไม่อยู่ในชุดที่ตรวจ: $BN"
+                SEEN="$SEEN$BN"$'\n'
+                if [ "$(sha "$1")" = "$H" ]; then echo "ผลงานตรงกับฉบับที่ตรวจ: $BN"
+                else echo "ผลงานเปลี่ยนหลังตรวจ ต้องตรวจซ้ำประเด็นที่แก้: $BN"; rc=3; fi ;;
+             *) die "ต้องระบุ --copy หรือ --work ก่อนไฟล์: $1" ;;
+           esac ;;
+      esac
+      shift
+    done
+    [ "$PEND" -ge 1 ] || die "$FLAG ต้องมีไฟล์ตามหลัง"
+    if [ "$SAWW" -eq 1 ]; then  # ระบุ --work แล้วต้องครบทุกผลงานในชุดที่ตรวจ
+      while IFS=$'\t' read -r kind h name; do
+        [ "$kind" = work ] || continue
+        case "$SEEN" in *$'\n'"$name"$'\n'*) ;; *) die "ระบุผลงานไม่ครบชุดที่ตรวจ ขาด: $name" ;; esac
+      done < "$D/_gate.tsv"
+    fi
+    echo "ผลที่ตรึงไม่ถูกแก้: $OUT $S"
+    exit $rc
+    ;;
+  *) die "$USAGE" ;;
+esac

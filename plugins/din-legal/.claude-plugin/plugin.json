@@ -1,0 +1,9 @@
+{
+  "name": "din-legal",
+  "displayName": "DIN & PARTNERS Legal",
+  "version": "0.1.0",
+  "description": "กติกาทีม วงตรวจข้ามค่ายกับ ChatGPT (มีด่านนโยบายการส่งข้อมูล) และการติดตามกฎหมายที่ใช้บังคับ · ระยะ 1",
+  "author": {
+    "name": "DIN & PARTNERS"
+  }
+}

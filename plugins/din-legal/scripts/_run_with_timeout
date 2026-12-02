@@ -1,0 +1,56 @@
+#!/usr/bin/perl
+# bin/_run_with_timeout SECS CMD [ARGS...] — helper ภายในของ bin/ask และ bin/council
+# รัน CMD พร้อม timeout (macOS ไม่มี `timeout`; Go binary เพิกเฉย SIGALRM จึงต้อง fork แล้วจัดการเอง)
+# เมื่อ timeout หรือตัวเองถูกสั่งหยุด (INT/TERM/HUP): TERM ทั้งต้นไม้ process ของ CMD → รอ ≤5s → KILL ที่เหลือ
+# exit: exit code ของ CMD · 124 timeout · 128+n ถ้า CMD ตายด้วย signal n · 129/130/143 ถ้าตัวเองถูกสั่งหยุด
+use strict;
+use warnings;
+use POSIX qw(:sys_wait_h);
+
+my $secs = shift @ARGV;
+die "usage: _run_with_timeout SECS CMD [ARGS...]\n"
+  unless defined $secs && $secs =~ /^[1-9][0-9]{0,5}$/ && @ARGV;
+
+my $pid = fork;
+die "fork failed: $!\n" unless defined $pid;
+if ($pid == 0) {
+  exec { $ARGV[0] } @ARGV or do { print STDERR "exec failed: $ARGV[0]: $!\n"; POSIX::_exit(127) };
+}
+
+sub tree {    # pid ของ CMD และลูกหลานทั้งหมด
+  my @queue = ($pid);
+  my @all;
+  while (@queue) {
+    my $p = shift @queue;
+    push @all, $p;
+    push @queue, grep { /^\d+$/ } split /\s+/, `/usr/bin/pgrep -P $p 2>/dev/null`;
+  }
+  return @all;
+}
+
+sub stop_tree_and_exit {
+  my $code = shift;
+  alarm 0;
+  my @procs = tree();
+  kill 'TERM', @procs;
+  for (1 .. 50) {
+    waitpid($pid, WNOHANG);
+    last unless grep { kill 0, $_ } @procs;
+    select(undef, undef, undef, 0.1);
+  }
+  my @left = grep { kill 0, $_ } @procs;
+  kill 'KILL', @left if @left;
+  waitpid($pid, 0);
+  exit $code;
+}
+
+$SIG{ALRM} = sub { stop_tree_and_exit(124) };
+$SIG{HUP}  = sub { stop_tree_and_exit(129) };
+$SIG{INT}  = sub { stop_tree_and_exit(130) };
+$SIG{TERM} = sub { stop_tree_and_exit(143) };
+
+alarm $secs;
+waitpid($pid, 0);
+my $status = $?;
+alarm 0;
+exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);

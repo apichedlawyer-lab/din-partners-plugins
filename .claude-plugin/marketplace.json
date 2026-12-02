@@ -1,0 +1,14 @@
+{
+  "name": "din-partners",
+  "description": "ปลั๊กอิน Claude Code สำหรับทีม DIN & PARTNERS",
+  "owner": {
+    "name": "DIN & PARTNERS"
+  },
+  "plugins": [
+    {
+      "name": "din-legal",
+      "source": "./plugins/din-legal",
+      "description": "กติกาทีม วงตรวจข้ามค่ายกับ ChatGPT (มีด่านนโยบายการส่งข้อมูล) และการติดตามกฎหมายที่ใช้บังคับ"
+    }
+  ]
+}

@@ -1,0 +1,345 @@
+#!/bin/bash
+# scripts/ask — ส่ง prompt หนึ่งครั้งไปยัง ChatGPT (Codex CLI) แบบ non-interactive · ฉบับทีม DIN & PARTNERS (plugin din-legal)
+# ดัดแปลงจาก bin/ask ของระบบเดิม (2 ธ.ค. 2569): ตัด Gemini · ใส่ด่านนโยบายทีม · log อยู่ในบ้านของผู้ใช้ ไม่อยู่ในโฟลเดอร์ plugin
+# ด่านนโยบายทีม (council/team-policy.conf):
+#   strict (ค่าเริ่มต้น) = ส่งได้เฉพาะข้อความที่ตัวสแกนไม่พบชื่อบุคคลที่มีคำนำหน้า เลขบัตร โทร อีเมล บัญชี เลขคดี หรือชื่อนิติบุคคล · ห้ามแนบภาพ
+#   ไม่พบไฟล์นโยบาย ค่าไม่รู้จัก หรือสแกนไม่ได้ = ไม่ส่ง (fail-closed)
+#   ตัวสแกนจับได้เฉพาะรูปแบบที่ระบุใน council/tools/pii_scan.py ไม่ใช่เครื่องรับรองว่าข้อมูลไม่ระบุตัวบุคคล ผู้ส่งยังต้องจัดชั้นข้อมูลเอง (สกิล team-rules)
+# ด่านตัวบท: คำขอที่อ้างมาตราหรือฎีกาต้องแนบข้อความต้นทางด้วย -L (council/tools/lawgate.py) · ข้ามได้ด้วย --no-law "เหตุผล" ที่ลง log
+# คำตอบออกทาง stdout, error ออก stderr, และบันทึก prompt+คำตอบไว้ใน $COUNCIL_LOG_DIR/<วันที่>/ ทุกครั้ง (ค่าเริ่มต้น ~/council-logs)
+set -u
+umask 077   # กันผู้ใช้อื่นบนเครื่องอ่าน log
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# ค่าส่วนตัวของผู้ใช้ (เช่น CODEX_BIN หรือรุ่นโมเดล) อ่านก่อนค่าเริ่มต้นของ plugin จึงชนะค่าเริ่มต้นได้ · ไม่มีผลต่อนโยบาย
+USER_CONF="${DIN_LEGAL_CONF:-$HOME/.config/din-legal/council.conf}"
+[ -f "$USER_CONF" ] && . "$USER_CONF"
+[ -f "$ROOT/council/council.conf" ] && . "$ROOT/council/council.conf"
+RUNNER="$ROOT/scripts/_run_with_timeout"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/ask gpt [options] [prompt...]
+       echo "prompt" | scripts/ask gpt [options]
+
+  prompt มาจาก argument หรือ stdin (ถ้าไม่ใส่ argument หรือใส่ "-")
+
+Options:
+  -f FILE    แนบเนื้อหาไฟล์ข้อความ (ใช้ซ้ำได้) — ส่งเฉพาะชื่อไฟล์ ไม่ส่ง path เต็ม
+             รับ UTF-8/UTF-16; PDF/DOCX/TIS-620 ต้องแปลงเป็น UTF-8 ก่อน
+  -L FILE    แนบข้อความตัวบทหรือคำพิพากษาต้นทาง (ใช้ซ้ำได้) เช่น 01-law.md
+             คำขอหรือไฟล์ -f ที่อ้างมาตรา/ฎีกา ต้องมีเลขที่อ้างอย่างน้อย 1 เลขอยู่ในไฟล์ -L ไม่เช่นนั้นสคริปต์หยุด
+             (ยกเว้นบทบาทข้อเท็จจริงล้วน: case-facts case-facts-audit claim-extractor)
+  --no-law R ส่งโดยไม่ผ่านด่านตัวบท พร้อมเหตุผล R เช่น งานตรวจระบบที่อ้างมาตราในกติกา ไม่ใช่งานกฎหมาย
+             บันทึกลง $COUNCIL_LOG_DIR/law-gate-bypass.tsv ก่อนส่ง (บันทึกไม่ได้ = ไม่ส่ง)
+  -i IMAGE   แนบภาพ (นโยบาย strict ไม่อนุญาต เพราะตัวสแกนอ่านข้อความในภาพไม่ได้)
+  -m MODEL   เปลี่ยน model เช่น gpt-6-astra
+  -e EFFORT  reasoning effort: low|medium|high|xhigh
+  -t SEC     timeout เป็นวินาที 1–86400 (default: ASK_TIMEOUT ใน council.conf)
+  -o FILE    บันทึกคำตอบลงไฟล์นี้ด้วย
+  --raw      ไม่ใส่ preamble (council/preamble.md)
+  --role R   แทรกบทบาทจาก council/roles/R.md ก่อนคำขอ (auditor, opinion, rebuttal, evaluator, final-check)
+  --no-web   ห้าม ChatGPT ค้นเว็บ (ค่าเริ่มต้น)
+  --web      เปิดให้ ChatGPT ค้นเว็บ (เฉพาะงาน P/I)
+  --         จบ option (ใช้เมื่อ prompt ขึ้นต้นด้วย "-")
+  -h         แสดงวิธีใช้
+
+นโยบายทีม: ดู council/team-policy.conf และสกิล team-rules · strict = ส่งได้เมื่อตัวสแกนไม่พบข้อมูลระบุตัวบุคคล และห้ามแนบภาพ
+ความปลอดภัย: ChatGPT รันแบบ --ignore-user-config + ปิด plugin/computer-use/shell, sandbox read-only, workspace ว่างชั่วคราว, ปิดค้นเว็บเป็นค่าเริ่มต้น
+
+Exit codes: 0 สำเร็จ · 2 ใช้งานผิดหรือด่านไม่ผ่าน · 124 timeout (คำตอบบางส่วน ถ้ามี จะพิมพ์พร้อมป้ายเตือน)
+            · 130/143 ถูกยกเลิก · อื่น ๆ = CLI ปลายทางล้มเหลว
+EOF
+}
+
+die()  { echo "ask: $*" >&2; exit 2; }
+warn() { echo "ask: คำเตือน: $*" >&2; }
+
+# พิมพ์เนื้อหาไฟล์เป็น UTF-8 · return 3 = binary, 4 = encoding ไม่รองรับ, อื่น ๆ = อ่านไม่สำเร็จ
+read_attachment() {
+  local f="$1" enc
+  [ -s "$f" ] || return 0
+  enc="$(file -b --mime-encoding -- "$f")" || return 1
+  case "$enc" in
+    us-ascii|utf-8)                          cat < "$f" ;;
+    utf-16le|utf-16be|utf-32le|utf-32be)     iconv -f "$enc" -t UTF-8 < "$f" ;;
+    binary)                                  return 3 ;;
+    *)                                       echo "$enc"; return 4 ;;
+  esac
+}
+
+# ---------- นโยบายทีม (อ่านจากไฟล์ใน plugin เท่านั้น ตัวแปร environment ไม่มีผล) ----------
+POLICY_FILE="$ROOT/council/team-policy.conf"
+ASK_POLICY=""
+[ -f "$POLICY_FILE" ] && [ -r "$POLICY_FILE" ] || die "ไม่พบไฟล์นโยบายทีม $POLICY_FILE — ไม่ส่งงาน (ติดตั้ง plugin ใหม่ หรือแจ้งผู้ดูแลระบบ)"
+. "$POLICY_FILE" || die "อ่านไฟล์นโยบายทีมไม่สำเร็จ — ไม่ส่งงาน"
+case "$ASK_POLICY" in
+  strict) ;;
+  *) die "นโยบายทีมไม่รู้จัก '${ASK_POLICY}' ใน $POLICY_FILE — ไม่ส่งงาน (ค่าที่รองรับ: strict)" ;;
+esac
+
+# ---------- provider ----------
+PROVIDER="${1:-}"
+case "$PROVIDER" in
+  gpt|chatgpt|openai|codex) PROVIDER=gpt ;;
+  gemini|google|agy)        die "ทีมไม่ใช้ Gemini ทุกช่องทาง — ใช้ scripts/ask gpt" ;;
+  -h|--help)                usage; exit 0 ;;
+  "")                       usage >&2; exit 2 ;;
+  *)                        die "ไม่รู้จัก provider '$PROVIDER' (ใช้ gpt)" ;;
+esac
+shift
+
+# ---------- options ----------
+FILES=()
+LAWS=()
+NOLAW=""
+IMAGES=()
+MODEL=""
+EFFORT=""
+TIMEOUT="${ASK_TIMEOUT:-900}"
+OUT=""
+RAW=0
+ROLE=""
+WEB="${GPT_WEB_SEARCH:-disabled}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -f|-L|-i|-m|-e|-t|-o|--role|--no-law)
+      [ $# -ge 2 ] || die "$1 ต้องมีค่าตามหลัง"
+      case "$1" in
+        --role) ROLE="$2" ;;
+        -f) FILES+=("$2") ;;
+        -L) LAWS+=("$2") ;;
+        --no-law) NOLAW="$2" ;;
+        -i) IMAGES+=("$2") ;;
+        -m) MODEL="$2" ;;
+        -e) EFFORT="$2" ;;
+        -t) TIMEOUT="$2" ;;
+        -o) OUT="$2" ;;
+      esac
+      shift 2 ;;
+    --raw)     RAW=1; shift ;;
+    --no-web)  WEB=disabled; shift ;;
+    --web)     WEB=live; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --)        shift; break ;;
+    -)         break ;;
+    -*)        die "ไม่รู้จัก option $1 (ดู scripts/ask -h; prompt ที่ขึ้นต้นด้วย - ให้ใส่ -- ก่อน)" ;;
+    *)         break ;;
+  esac
+done
+case "$TIMEOUT" in ''|*[!0-9]*) die "-t ต้องเป็นจำนวนเต็มวินาที" ;; esac
+[ ${#TIMEOUT} -le 6 ] || die "-t ต้องอยู่ระหว่าง 1–86400"
+TIMEOUT=$((10#$TIMEOUT))   # กันเลข 0 นำหน้าถูกตีความเป็นฐาน 8
+[ "$TIMEOUT" -ge 1 ] && [ "$TIMEOUT" -le 86400 ] || die "-t ต้องอยู่ระหว่าง 1–86400"
+[ -x "$RUNNER" ] || die "ไม่พบ $RUNNER"
+# ภาพ: ตัวสแกนอ่านข้อความในภาพไม่ได้ → นโยบาย strict ห้ามแนบ
+[ ${#IMAGES[@]} -eq 0 ] || die "นโยบายทีม strict ห้ามแนบภาพ (-i): ตัวสแกนตรวจข้อความในภาพไม่ได้ — ถอดข้อความแล้วปิดชื่อก่อน แนบเป็น -f"
+
+MODEL="${MODEL:-${GPT_MODEL:-}}"; EFFORT="${EFFORT:-${GPT_EFFORT:-}}"
+
+# ---------- prompt ----------
+if [ $# -gt 0 ] && [ "$1" != "-" ]; then
+  PROMPT="$*"
+else
+  [ -t 0 ] && die "ไม่มี prompt (ใส่เป็น argument หรือ pipe ทาง stdin)"
+  PROMPT="$(cat)" || die "อ่าน prompt จาก stdin ไม่สำเร็จ"
+fi
+# ใช้ case แทน ${PROMPT//...}: แบบหลังช้าระดับ O(n²) ใน bash 3.2
+case "$PROMPT" in *[![:space:]]*) ;; *) die "prompt ว่าง" ;; esac
+
+FULL=""
+if [ "$RAW" -eq 0 ] && [ -f "$ROOT/council/preamble.md" ]; then
+  FULL="$(cat < "$ROOT/council/preamble.md")"$'\n\n' || die "อ่าน preamble ไม่สำเร็จ"
+fi
+if [ -n "$ROLE" ]; then
+  case "$ROLE" in *[!a-z0-9-]*) die "--role ใช้ได้เฉพาะ a-z 0-9 -" ;; esac
+  [ -f "$ROOT/council/roles/$ROLE.md" ] || die "ไม่พบบทบาท: council/roles/$ROLE.md"
+  FULL+="$(cat < "$ROOT/council/roles/$ROLE.md")"$'\n\n' || die "อ่านบทบาทไม่สำเร็จ"
+fi
+[ -n "$FULL" ] && FULL+="[คำขอ]"$'\n'
+FULL+="$PROMPT"
+DOC_TEXT=""    # prompt + เนื้อหา -f สำหรับด่านตัวบท (ไม่รวม preamble และบทบาท)
+LAW_TEXT=""    # เนื้อหา -L
+USER_TEXT="$PROMPT"   # ทุกอย่างที่ผู้ใช้ส่ง (คำขอ ชื่อไฟล์ เนื้อหาไฟล์) สำหรับด่านนโยบาย · preamble และบทบาทเป็นของ plugin ไม่สแกน
+attach() {    # attach <ไฟล์> <ชนิด: doc|law>
+  local f="$1" kind="$2" tag
+  [ -f "$f" ] && [ -r "$f" ] || die "ไม่พบหรืออ่านไฟล์ไม่ได้: $f"
+  CONTENT="$(read_attachment "$f")"
+  case $? in
+    0) ;;
+    3) die "ไฟล์ '$f' เป็น binary (PDF/DOCX?) — แปลงเป็นข้อความ UTF-8 ก่อนแล้วค่อยแนบ" ;;
+    4) die "ไฟล์ '$f' ใช้ encoding '$CONTENT' — แปลงเป็น UTF-8 ก่อน เช่น iconv -f TIS-620 -t UTF-8" ;;
+    *) die "อ่านไฟล์ไม่สำเร็จ: $f" ;;
+  esac
+  if [ "$kind" = law ]; then
+    case "$CONTENT" in *[![:space:]]*) ;; *) die "ไฟล์ -L ว่าง: $f" ;; esac
+    LAW_TEXT+=$'\n'"$CONTENT"; tag=" kind=\"law-source\""
+  else
+    DOC_TEXT+=$'\n'"$CONTENT"; tag=""
+  fi
+  USER_TEXT+=$'\n'"$(basename -- "$f")"$'\n'"$CONTENT"
+  # ส่งเฉพาะชื่อไฟล์: path เต็มอาจมีชื่อลูกความหรือชื่อบัญชีผู้ใช้
+  FULL+=$'\n\n'"<file name=\"$(basename -- "$f")\"$tag>"$'\n'"$CONTENT"$'\n'"</file>"
+}
+for f in ${FILES[@]+"${FILES[@]}"}; do attach "$f" doc; done
+for f in ${LAWS[@]+"${LAWS[@]}"}; do attach "$f" law; done
+
+# ---------- ด่านนโยบายทีม strict: สแกนทุกครั้งที่ส่ง ไม่ว่าเปิดค้นเว็บหรือไม่ ----------
+PII_HITS="$(printf '%s' "$USER_TEXT" | python3 -I "$ROOT/council/tools/pii_scan.py" 2>/dev/null)" || PII_HITS="(สแกนไม่ได้ — ถือว่าไม่ผ่าน)"
+[ -z "$PII_HITS" ] || die "นโยบายทีม strict: พบข้อมูลที่อาจระบุตัวบุคคลในคำขอหรือไฟล์แนบ: ${PII_HITS} — ไม่ส่งงาน · ปิดชื่อด้วยรหัสแทน (นาย A · น.ส. B · บริษัท X-1 ไม่ต่อท้ายจำกัด) และตัดเลขบัตร โทร อีเมล บัญชี เลขคดี แล้วส่งใหม่ (สกิล team-rules ข้อ 2)"
+POLICY_GATE="strict · pii_scan ผ่าน"
+
+# ---------- ด่านตัวบท ----------
+# งานที่อ้างกฎหมายต้องแนบตัวบทต้นทางให้ ChatGPT · ยกเว้นบทบาทที่คำสั่งบทบาทห้ามวิเคราะห์ข้อกฎหมาย
+LAWGATE_EXEMPT_ROLES="case-facts case-facts-audit claim-extractor"
+LAW_GATE=""
+exempt_role=0
+for r in $LAWGATE_EXEMPT_ROLES; do [ "$ROLE" = "$r" ] && exempt_role=1; done
+if [ -n "$NOLAW" ]; then
+  case "$NOLAW" in *[![:space:]]*) ;; *) die "--no-law ต้องมีเหตุผล" ;; esac
+fi
+LOGBASE="${COUNCIL_LOG_DIR:-$HOME/council-logs}"
+if [ "$exempt_role" -eq 1 ]; then
+  LAW_GATE="exempt: บทบาท $ROLE (ข้อเท็จจริงล้วน)"
+else
+  # ส่งทาง stdin คั่นด้วย NUL · pipefail: ฝั่งส่งข้อมูลล้มกลางทาง = ตรวจไม่ได้
+  GATE_OUT="$(set -o pipefail; { printf '%s\n%s' "$PROMPT" "$DOC_TEXT"; printf '\0'; printf '%s' "$LAW_TEXT"; } \
+              | python3 -I "$ROOT/council/tools/lawgate.py" - 2>&1)"; GRC=$?
+  GATE_DETAIL="$(printf '%s\n' "$GATE_OUT" | sed '1d' | tr '\n' ' ')"
+  # ข้ามด่าน: บันทึกเหตุผลลงบัญชีก่อนส่งงาน · บันทึกไม่ได้ = ไม่ส่ง
+  record_bypass() {
+    local line
+    line="$(date '+%Y-%m-%dT%H:%M:%S%z')"$'\t'"pid $$"$'\t'"$(printf '%s' "$NOLAW" | tr '\t\n' '  ')"$'\t'"$(printf '%s' "$1" | tr '\t\n' '  ')"
+    { mkdir -p "$LOGBASE" && printf '%s\n' "$line" >> "$LOGBASE/law-gate-bypass.tsv"; } 2>/dev/null \
+      || die "บันทึกเหตุผล --no-law ลง $LOGBASE/law-gate-bypass.tsv ไม่สำเร็จ — ไม่ส่งงาน"
+  }
+  case "$GRC" in
+    0) LAW_GATE="pass · $GATE_DETAIL"
+       printf '%s\n' "$GATE_OUT" | grep '^เตือน:' | sed 's/^/ask: ด่านตัวบท /' >&2 ;;
+    3) if [ -n "$NOLAW" ]; then
+         record_bypass "$GATE_DETAIL"
+         LAW_GATE="bypass: $NOLAW · $GATE_DETAIL"
+         warn "ข้ามด่านตัวบทด้วย --no-law ($NOLAW) · $GATE_DETAIL"
+       else
+         die "ด่านตัวบท: ${GATE_DETAIL}— แนบข้อความตัวบทหรือคำพิพากษาต้นทางด้วย -L <ไฟล์> (ฉบับที่ใช้บังคับ ณ วันของเหตุการณ์) · งานที่ไม่ต้องตรวจข้อกฎหมาย ใส่ --no-law \"เหตุผล\" (ลง log)"
+       fi ;;
+    *) if [ -n "$NOLAW" ]; then
+         record_bypass "ตรวจไม่ได้ (exit $GRC)"
+         LAW_GATE="bypass: $NOLAW · ตรวจไม่ได้ (exit $GRC)"
+         warn "ด่านตัวบทตรวจไม่ได้ (exit $GRC) · ส่งต่อเพราะใส่ --no-law ($NOLAW)"
+       else
+         die "ด่านตัวบทตรวจไม่ได้ (exit $GRC) — ถือว่าไม่ผ่าน: $(printf '%s' "$GATE_OUT" | head -3 | tr '\n' ' ')"
+       fi ;;
+  esac
+fi
+
+# ---------- workspace / log ----------
+LOGDIR="$LOGBASE/$(date +%Y-%m-%d)"
+mkdir -p "$LOGDIR" || die "สร้างโฟลเดอร์ log ไม่ได้: $LOGDIR"
+LOG="$LOGDIR/$(date +%H%M%S)-$PROVIDER-$$.md"
+TMPD="$(mktemp -d "${TMPDIR:-/tmp}/ask.XXXXXX")" || die "mktemp ล้มเหลว"
+if [ "${ASK_KEEP_TMP:-0}" = 1 ]; then
+  warn "ASK_KEEP_TMP=1: เก็บไฟล์ชั่วคราวไว้ที่ $TMPD (ไม่ลบ)"
+else
+  trap 'rm -rf "$TMPD"' EXIT
+fi
+# CLI รันใน workspace ว่าง ไม่ใช่ในโปรเจกต์ → โมเดลไม่เห็นเอกสารจริงหรือ log
+WORK="$TMPD/work"
+mkdir "$WORK" || die "สร้าง workspace ไม่ได้"
+RESP="$TMPD/response.txt"
+ERRLOG="$TMPD/stderr.txt"
+: > "$RESP"
+printf '%s' "$FULL" > "$TMPD/prompt.txt" || die "เขียน prompt ชั่วคราวไม่สำเร็จ"
+START=$(date +%s)
+
+# ---------- call ----------
+# รัน watchdog เป็น background แล้ว `wait` เพื่อให้ trap ทำงานทันทีเมื่อถูกยกเลิก และส่งต่อสัญญาณให้ทั้งต้นไม้ process
+CHILD=""
+trap '[ -n "$CHILD" ] && { kill -TERM "$CHILD" 2>/dev/null; wait "$CHILD" 2>/dev/null; }; echo "ask[$PROVIDER]: ถูกยกเลิก" >&2; exit 130' INT TERM HUP
+[ -n "${CODEX_BIN:-}" ] && [ -x "$CODEX_BIN" ] || CODEX_BIN="$(command -v codex 2>/dev/null || true)"
+[ -n "$CODEX_BIN" ] && [ -x "$CODEX_BIN" ] || die "ไม่พบ Codex CLI — ติดตั้งแอป ChatGPT (Mac) หรือแอป Codex (Windows) แล้ว login หรือตั้ง CODEX_BIN ใน ~/.config/din-legal/council.conf"
+[ -n "$MODEL" ] || die "ต้องตั้ง GPT_MODEL ใน council/council.conf หรือ ~/.config/din-legal/council.conf"
+# --ignore-user-config: ไม่โหลด plugin/MCP/computer-use จาก config ผู้ใช้ แล้วปิด feature ที่ไม่จำเป็นต่อการให้ความเห็น
+cmd=("$CODEX_BIN" exec --skip-git-repo-check --ephemeral --ignore-user-config -s read-only --color never
+     -C "$WORK" -o "$RESP" -m "$MODEL" -c "web_search=\"$WEB\"")
+for feat in apps plugins remote_plugin computer_use browser_use browser_use_external \
+            browser_use_full_cdp_access in_app_browser code_mode_host multi_agent image_generation \
+            skill_mcp_dependency_install tool_suggest hooks workspace_dependencies goals \
+            shell_tool unified_exec; do
+  cmd+=(-c "features.$feat=false")
+done
+[ -n "$EFFORT" ] && cmd+=(-c "model_reasoning_effort=\"$EFFORT\"")
+(cd "$WORK" && exec "$RUNNER" "$TIMEOUT" "${cmd[@]}" -) < "$TMPD/prompt.txt" > "$ERRLOG" 2>&1 &
+CHILD=$!
+wait "$CHILD"
+RC=$?
+trap - INT TERM HUP
+DUR=$(( $(date +%s) - START ))
+
+if [ "$RC" -eq 0 ] && [ -z "$(tr -d '[:space:]' < "$RESP")" ]; then
+  RC=1
+  echo "(CLI จบโดยไม่มีคำตอบ)" >> "$ERRLOG"
+fi
+
+# ---------- ลิมิต: สแกนเฉพาะเมื่อล้มหรือ timeout · ไม่เปลี่ยน exit code ----------
+LIMIT_HIT=""
+if [ "$RC" -ne 0 ]; then
+  LIMIT_HIT="$(python3 -I "$ROOT/council/tools/limitscan.py" "$ERRLOG" --tail 40 2>/dev/null | head -1)"
+fi
+
+# ---------- write log ----------
+{
+  echo "---"
+  echo "provider: $PROVIDER"
+  echo "model: ${MODEL:-default}"
+  echo "effort: ${EFFORT:-default}"
+  echo "web_search: $WEB"
+  echo "started: $(date -r "$START" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date -d "@$START" '+%Y-%m-%dT%H:%M:%S%z')"
+  echo "duration_s: $DUR"
+  echo "exit: $RC"
+  [ -n "$LIMIT_HIT" ] && echo "limit: $LIMIT_HIT"
+  for f in ${FILES[@]+"${FILES[@]}"}; do echo "file: $f"; done
+  for f in ${LAWS[@]+"${LAWS[@]}"}; do echo "law: $f"; done
+  echo "policy_gate: $POLICY_GATE"
+  echo "law_gate: $LAW_GATE"
+  echo "---"
+  echo
+  echo "## Prompt"
+  echo
+  printf '%s\n' "$FULL"
+  echo
+  echo "## Response"
+  echo
+  cat "$RESP"
+  if [ "$RC" -ne 0 ]; then
+    echo
+    echo "## Error (tail)"
+    echo
+    tail -40 "$ERRLOG"
+  fi
+} > "$LOG" || warn "เขียน log ไม่สำเร็จ: $LOG"
+
+# ---------- output ----------
+if [ "$RC" -ne 0 ]; then
+  if [ "$RC" -eq 124 ]; then
+    if [ -n "$(tr -d '[:space:]' < "$RESP")" ]; then
+      echo "⚠️ [คำตอบไม่สมบูรณ์ — ${PROVIDER} timeout หลัง ${TIMEOUT}s; ข้อความด้านล่างถูกตัดกลางทาง]"
+      cat "$RESP"
+    fi
+    echo "ask[$PROVIDER]: timeout หลัง ${TIMEOUT}s — log: $LOG" >&2
+  else
+    echo "ask[$PROVIDER]: ล้มเหลว (exit $RC) — log: $LOG" >&2
+    tail -15 "$ERRLOG" >&2
+  fi
+  if [ -n "$LIMIT_HIT" ]; then
+    echo "ask[$PROVIDER]: ⛔ ChatGPT ติดลิมิต — รอบนี้ยังไม่ได้ตรวจ · หลักฐาน: $LIMIT_HIT" >&2
+    echo "ask[$PROVIDER]: แจ้งผู้ใช้ทันที (บริการ งานที่ค้าง เวลารีเซ็ตถ้ามี) · ห้ามยิงซ้ำจนกว่าจะรีเซ็ต · ห้ามถือว่าตรวจแล้ว" >&2
+  fi
+  exit "$RC"
+fi
+cat "$RESP" || exit 1
+if [ -n "$OUT" ]; then
+  cp "$RESP" "$OUT" || { echo "ask: บันทึก -o ไม่สำเร็จ: $OUT" >&2; exit 1; }
+fi
+echo "ask[$PROVIDER]: ${MODEL:-default} · ${DUR}s · log: $LOG" >&2
+exit 0
